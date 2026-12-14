@@ -1,0 +1,4 @@
+User-agent: *
+Allow: /
+
+Sitemap: https://moonjun-hyeok.github.io/avatarpacer/sitemap.xml
