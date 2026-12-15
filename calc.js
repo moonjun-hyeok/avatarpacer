@@ -1,37 +1,49 @@
 /*
- * AvatarPacer — AI avatar video credit & plan calculator
- * Pure static JS. No network requests, no storage beyond the URL hash.
- * Plan data checked on the official pricing/help pages on 2026-12-14 (see index.html "Sources").
+ * AvatarPacer — pure calculation core (no DOM, no network, no storage).
+ * Loads in the browser as window.AvatarPacerCalc and in Node via require().
+ *
+ * Data checked on the official pages on 2026-12-15 (see index.html "Plan data used"):
+ *   - Pricing page: Starter $19/mo or $168/yr with 1,250 credits/mo or 15,000/yr;
+ *     Pro $89/mo or $708/yr with 6,000 credits/mo or 72,000/yr; Basic 500 credits + 10 min/mo.
+ *   - Help center (credits guide, and the "plans changing on October 1, 2026" article):
+ *     every self-serve plan, Basic included, gets the same monthly base of 500 credits
+ *     and 10 minutes of video creation or dubbing; Starter totals 1,750 and Pro 6,500 credits/mo.
+ *     Video about 100 credits/min, dubbing 80 (lip sync) or 40 (no lip sync) credits/min.
+ *
+ * creditBasis 'help'    (default): base allowance added to every plan → 1,750 / 6,500 a month.
+ * creditBasis 'pricing' (cautious): paid plans get only the credits printed on the pricing page.
  */
-(function (root) {
+(function (root, factory) {
+  var api = factory();
+  if (typeof module === 'object' && module.exports) module.exports = api;
+  if (root) root.AvatarPacerCalc = api;
+})(typeof globalThis !== 'undefined' ? globalThis : this, function () {
   'use strict';
 
   var DATA = {
-    checked: '2026-12-14',
-    // Credits per finished minute (official help center, checked 2026-12-14)
+    checked: '2026-12-15',
+    // Credits per finished minute (help center, checked 2026-12-15)
     rates: { studio: 100, dubLip: 80, dubNoLip: 40 },
+    // Monthly base allowance on every self-serve plan (help center, checked 2026-12-15).
+    // TODO(사용자 확인): the help center says "every self-serve plan includes the same monthly
+    // allowance"; that this also applies on yearly billing is our reading, not a quoted line.
+    base: { credits: 500, freeMin: 10 },
     plans: [
-      {
-        id: 'basic', name: 'Basic (free)', download: false,
-        monthly: { price: 0, credits: 500, freeMin: 10 },
-        annual: null // monthly only
-      },
-      {
-        id: 'starter', name: 'Starter', download: true,
-        monthly: { price: 19, credits: 1250, freeMin: 0 },
-        annual: { price: 168, credits: 15000, freeMin: 0 }
-      },
-      {
-        id: 'pro', name: 'Pro', download: true,
-        monthly: { price: 89, credits: 6000, freeMin: 0 },
-        annual: { price: 708, credits: 72000, freeMin: 0 }
-      }
+      { id: 'basic', name: 'Basic (free)', download: false,
+        monthly: { price: 0, credits: 0 }, annual: null },            // Basic = base allowance only, monthly only
+      { id: 'starter', name: 'Starter', download: true,
+        monthly: { price: 19, credits: 1250 }, annual: { price: 168, credits: 15000 } },
+      { id: 'pro', name: 'Pro', download: true,
+        monthly: { price: 89, credits: 6000 }, annual: { price: 708, credits: 72000 } }
     ],
-    // Pro "flexible credit tiers" (credits per month). Prices for higher tiers are not published here.
-    proTiers: [6000, 12000, 24000, 36000, 48000]
+    // Pro monthly plan-credit tiers shown on the pricing page (prices of higher tiers not modelled).
+    proTiers: [6000, 12000, 24000, 36000, 48000],
+    limits: { wpm: [60, 300], cpm: [100, 600], buffer: [0, 200], dubLangs: [0, 50] }
   };
 
-  var CJK = /[぀-ヿ㐀-䶿一-鿿가-힯豈-﫿]/g;
+  // Hiragana/Katakana, CJK Ext A, CJK Unified, Hangul Jamo, Hangul compatibility Jamo, Hangul syllables, CJK compatibility
+  var CJK = /[぀-ヿ㐀-䶿一-鿿ᄀ-ᇿ㄰-㆏가-힯豈-﫿]/g;
+  var EPS = 1e-9;
 
   function num(v, fallback) {
     var n = typeof v === 'number' ? v : parseFloat(v);
@@ -39,80 +51,151 @@
   }
   function clamp(v, lo, hi) { return Math.min(hi, Math.max(lo, v)); }
 
-  /** Count spoken units in a script: Latin-style words and CJK characters (Korean/Japanese/Chinese). */
+  /** Count spoken units in a script: Latin-style words and CJK characters. */
   function countText(text) {
-    text = String(text || '');
-    var cjkMatches = text.match(CJK);
-    var cjk = cjkMatches ? cjkMatches.length : 0;
+    text = String(text == null ? '' : text);
+    var m = text.match(CJK);
+    var cjk = m ? m.length : 0;
     var rest = text.replace(CJK, ' ');
-    var tokens = rest.split(/\s+/).filter(function (t) { return /[A-Za-z0-9À-ɏЀ-ӿ]/.test(t); });
-    return { words: tokens.length, cjk: cjk };
+    var words = rest.split(/\s+/).filter(function (t) { return /[A-Za-z0-9À-ɏЀ-ӿ]/.test(t); }).length;
+    return { words: words, cjk: cjk };
   }
 
-  /** Normalise user inputs with safe defaults. */
+  /** Minutes of speech: words ÷ wpm + CJK characters ÷ cpm. */
+  function scriptMinutes(words, cjk, wpm, cpm) {
+    words = Math.max(0, num(words, 0)); cjk = Math.max(0, num(cjk, 0));
+    wpm = num(wpm, 0); cpm = num(cpm, 0);
+    return (wpm > 0 ? words / wpm : 0) + (cpm > 0 ? cjk / cpm : 0);
+  }
+
+  /** Inverse of scriptMinutes for a Latin-only script: words that fit in a number of minutes. */
+  function wordsForMinutes(minutes, wpm) {
+    minutes = Math.max(0, num(minutes, 0)); wpm = num(wpm, 0);
+    return wpm > 0 ? Math.round(minutes * wpm) : 0;
+  }
+
+  /** Normalise user inputs with safe defaults. `adjusted` lists fields that were clamped. */
   function normalise(i) {
     i = i || {};
     var r = i.rates || {};
+    var adjusted = [];
+    function lim(name, raw, def, lo, hi) {
+      var v = num(raw, def), c = clamp(v, lo, hi);
+      if (c !== v) adjusted.push(name);
+      return c;
+    }
+    var L = DATA.limits;
     return {
       words: Math.max(0, Math.round(num(i.words, 0))),
       cjk: Math.max(0, Math.round(num(i.cjk, 0))),
-      wpm: clamp(num(i.wpm, 150), 60, 300),
-      cpm: clamp(num(i.cpm, 300), 100, 600),
+      wpm: lim('wpm', i.wpm, 150, L.wpm[0], L.wpm[1]),
+      cpm: lim('cpm', i.cpm, 300, L.cpm[0], L.cpm[1]),
       minutesOverride: Math.max(0, num(i.minutesOverride, 0)),
       videos: Math.max(0, num(i.videos, 4)),
-      dubLangs: Math.max(0, Math.round(num(i.dubLangs, 0))),
+      dubLangs: Math.round(lim('dubLangs', i.dubLangs, 0, L.dubLangs[0], L.dubLangs[1])),
       lipSync: i.lipSync === undefined ? true : !!i.lipSync,
-      buffer: clamp(num(i.buffer, 15), 0, 200),
+      buffer: lim('buffer', i.buffer, 15, L.buffer[0], L.buffer[1]),
       billing: i.billing === 'annual' ? 'annual' : 'monthly',
       needDownload: i.needDownload === undefined ? true : !!i.needDownload,
+      creditBasis: i.creditBasis === 'pricing' ? 'pricing' : 'help',
       rates: {
         studio: Math.max(1, num(r.studio, DATA.rates.studio)),
         dubLip: Math.max(1, num(r.dubLip, DATA.rates.dubLip)),
         dubNoLip: Math.max(1, num(r.dubNoLip, DATA.rates.dubNoLip))
-      }
+      },
+      adjusted: adjusted
     };
+  }
+
+  /** Monthly allowance of a plan under a credit basis: { credits, freeMin, planCredits, baseCredits }. */
+  function planAllowance(plan, billing, creditBasis) {
+    var mode = billing === 'annual' && plan.annual ? 'annual' : 'monthly';
+    var t = plan[mode];
+    var planCredits = mode === 'annual' ? t.credits / 12 : t.credits;
+    var withBase = plan.id === 'basic' || creditBasis !== 'pricing';
+    var baseCredits = withBase ? DATA.base.credits : 0;
+    return {
+      mode: mode,
+      price: t.price,
+      planCredits: planCredits,
+      baseCredits: baseCredits,
+      credits: planCredits + baseCredits,
+      freeMin: withBase ? DATA.base.freeMin : 0
+    };
+  }
+
+  /**
+   * Credits charged for buffered minutes after included minutes are used.
+   * Included minutes cover video minutes first, then dubbing minutes.
+   */
+  function creditsAfterFree(studioMin, dubMin, freeMin, studioRate, dubRate) {
+    var fs = Math.min(freeMin, studioMin);
+    var fd = Math.min(freeMin - fs, dubMin);
+    return {
+      credits: (studioMin - fs) * studioRate + (dubMin - fd) * dubRate,
+      freeUsed: fs + fd
+    };
+  }
+
+  /**
+   * Inverse: how many finished minutes (video + dubbed) a credit allowance covers,
+   * for a given share of video minutes, buffer and included minutes.
+   */
+  function maxOutputMinutes(credits, freeMin, studioShare, buffer, studioRate, dubRate) {
+    credits = Math.max(0, credits); freeMin = Math.max(0, freeMin);
+    var s = clamp(isFinite(studioShare) ? studioShare : 1, 0, 1), d = 1 - s, k = 1 + buffer / 100;
+    var perMin = k * (s * studioRate + d * dubRate);
+    if (perMin <= 0) return 0;
+    // Case A: included minutes all used on video minutes.
+    var mA = (credits + freeMin * studioRate) / perMin;
+    if (s * mA * k >= freeMin - EPS) return mA;
+    // Case B: video minutes covered in full, the rest of the included minutes go to dubbing.
+    return d > 0 ? (credits / dubRate + freeMin) / k : freeMin / k;
   }
 
   /** Main calculation. Returns usage, per-plan comparison and a recommendation. */
   function compute(input) {
     var i = normalise(input);
-    var minPerVideo = i.minutesOverride > 0 ? i.minutesOverride : (i.words / i.wpm + i.cjk / i.cpm);
+    var minPerVideo = i.minutesOverride > 0 ? i.minutesOverride : scriptMinutes(i.words, i.cjk, i.wpm, i.cpm);
     var studioMin = minPerVideo * i.videos;
     var dubMin = studioMin * i.dubLangs;
+    var outputMin = studioMin + dubMin;
+    var k = 1 + i.buffer / 100;
     var dubRate = i.lipSync ? i.rates.dubLip : i.rates.dubNoLip;
     var creditsStudio = studioMin * i.rates.studio;
     var creditsDub = dubMin * dubRate;
     var rawCredits = creditsStudio + creditsDub;
-    var needCredits = rawCredits * (1 + i.buffer / 100); // per month
-    var outputMin = studioMin + dubMin;
-    var creditsPerOutputMin = outputMin > 0 ? needCredits / outputMin : i.rates.studio * (1 + i.buffer / 100);
+    var needCredits = rawCredits * k; // gross, before included minutes
+    var studioShare = outputMin > 0 ? studioMin / outputMin : 1;
 
     var plans = DATA.plans.map(function (p) {
-      var mode = i.billing === 'annual' && p.annual ? 'annual' : 'monthly';
-      var t = p[mode];
-      var monthlyCredits = mode === 'annual' ? t.credits / 12 : t.credits;
-      // Free minutes (Basic) are converted to credit-equivalents at the Studio rate.
-      var capacity = monthlyCredits + t.freeMin * i.rates.studio;
-      var costMonth = mode === 'annual' ? t.price / 12 : t.price;
-      var fits = capacity + 1e-9 >= needCredits;
+      var a = planAllowance(p, i.billing, i.creditBasis);
+      var charged = creditsAfterFree(studioMin * k, dubMin * k, a.freeMin, i.rates.studio, dubRate);
+      var fits = charged.credits <= a.credits + EPS;
+      var costMonth = a.mode === 'annual' ? a.price / 12 : a.price;
+      var maxOut = maxOutputMinutes(a.credits, a.freeMin, studioShare, i.buffer, i.rates.studio, dubRate);
+      var perVideoOut = minPerVideo * (1 + i.dubLangs);
       return {
         id: p.id,
         name: p.name,
-        billing: mode,
+        billing: a.mode,
         download: p.download,
-        price: t.price,
+        price: a.price,
         costMonth: costMonth,
-        costYear: mode === 'annual' ? t.price : t.price * 12,
-        creditsMonth: monthlyCredits,
-        capacity: capacity,
+        costYear: a.mode === 'annual' ? a.price : a.price * 12,
+        creditsMonth: a.credits,
+        planCredits: a.planCredits,
+        baseCredits: a.baseCredits,
+        freeMin: a.freeMin,
+        freeUsed: charged.freeUsed,
+        chargedCredits: charged.credits,
         fits: fits,
         usable: fits && (p.download || !i.needDownload),
-        utilisation: capacity > 0 ? needCredits / capacity : Infinity,
-        maxOutputMin: creditsPerOutputMin > 0 ? capacity / creditsPerOutputMin : 0,
-        costPerOutputMin: outputMin > 0 ? costMonth / outputMin : null,
-        videosCovered: (minPerVideo > 0 && creditsPerOutputMin > 0)
-          ? Math.floor(capacity / (minPerVideo * (1 + i.dubLangs) * creditsPerOutputMin) + 1e-9)
-          : null
+        shortBy: fits ? 0 : charged.credits - a.credits,
+        utilisation: a.credits > 0 ? charged.credits / a.credits : (charged.credits > 0 ? Infinity : 0),
+        maxOutputMin: maxOut,
+        costPerOutputMin: outputMin > 0 && costMonth > 0 ? costMonth / outputMin : null,
+        videosCovered: perVideoOut > 0 ? Math.floor(maxOut / perVideoOut + EPS) : null
       };
     });
 
@@ -121,9 +204,13 @@
     var rec = usable.length ? usable[0] : null;
 
     var tier = null;
-    if (!rec) {
-      for (var k = 0; k < DATA.proTiers.length; k++) {
-        if (DATA.proTiers[k] + 1e-9 >= needCredits) { tier = DATA.proTiers[k]; break; }
+    if (needCredits <= 0) rec = null;
+    if (!rec && needCredits > 0) {
+      var baseC = i.creditBasis === 'pricing' ? 0 : DATA.base.credits;
+      var baseM = i.creditBasis === 'pricing' ? 0 : DATA.base.freeMin;
+      var chargedPro = creditsAfterFree(studioMin * k, dubMin * k, baseM, i.rates.studio, dubRate).credits;
+      for (var t = 0; t < DATA.proTiers.length; t++) {
+        if (DATA.proTiers[t] + baseC + EPS >= chargedPro) { tier = DATA.proTiers[t]; break; }
       }
     }
 
@@ -138,176 +225,20 @@
       rawCredits: rawCredits,
       needCredits: needCredits,
       plans: plans,
-      recommendation: rec ? rec.id : (tier ? 'pro-tier' : 'enterprise'),
+      recommendation: rec ? rec.id : (tier ? 'pro-tier' : (needCredits > 0 ? 'enterprise' : null)),
       proTier: tier
     };
   }
 
-  var api = { DATA: DATA, countText: countText, normalise: normalise, compute: compute };
-  if (typeof module !== 'undefined' && module.exports) module.exports = api;
-  root.AvatarPacer = api;
-
-  /* ---------------- Browser UI ---------------- */
-  if (typeof document === 'undefined') return;
-
-  function $(id) { return document.getElementById(id); }
-  function fmt(n, d) {
-    if (n === null || n === undefined || !isFinite(n)) return '–';
-    return n.toLocaleString('en-US', { minimumFractionDigits: d || 0, maximumFractionDigits: d || 0 });
-  }
-  function money(n) {
-    if (n === null || !isFinite(n)) return '–';
-    return '$' + n.toLocaleString('en-US', { minimumFractionDigits: n < 10 && n % 1 ? 2 : 0, maximumFractionDigits: 2 });
-  }
-  function mins(m) {
-    if (!isFinite(m)) return '–';
-    var total = Math.round(m * 60);
-    var h = Math.floor(total / 3600), mm = Math.floor((total % 3600) / 60), s = total % 60;
-    if (h) return h + 'h ' + mm + 'm';
-    return mm + 'm ' + (s < 10 ? '0' : '') + s + 's';
-  }
-
-  var FIELDS = ['words', 'cjk', 'wpm', 'cpm', 'minutesOverride', 'videos', 'dubLangs', 'buffer', 'rStudio', 'rDubLip', 'rDubNoLip'];
-
-  function readInputs() {
-    return {
-      words: $('words').value,
-      cjk: $('cjk').value,
-      wpm: $('wpm').value,
-      cpm: $('cpm').value,
-      minutesOverride: $('minutesOverride').value,
-      videos: $('videos').value,
-      dubLangs: $('dubLangs').value,
-      lipSync: $('lipSync').checked,
-      buffer: $('buffer').value,
-      billing: $('billAnnual').checked ? 'annual' : 'monthly',
-      needDownload: $('needDownload').checked,
-      rates: { studio: $('rStudio').value, dubLip: $('rDubLip').value, dubNoLip: $('rDubNoLip').value }
-    };
-  }
-
-  function render() {
-    var r = compute(readInputs());
-    var i = r.inputs;
-    $('outMinPerVideo').textContent = mins(r.minPerVideo);
-    $('outStudioMin').textContent = mins(r.studioMin);
-    $('outDubMin').textContent = mins(r.dubMin);
-    $('outCredits').textContent = fmt(Math.ceil(r.needCredits));
-    $('outCreditsBreak').textContent = fmt(Math.round(r.creditsStudio)) + ' video + ' +
-      fmt(Math.round(r.creditsDub)) + ' dubbing + ' + i.buffer + '% edit buffer';
-    $('dubBlock').hidden = i.dubLangs === 0;
-
-    var verdict = $('verdict');
-    var rec = null;
-    r.plans.forEach(function (p) { if (p.id === r.recommendation) rec = p; });
-    if (r.needCredits <= 0) {
-      verdict.innerHTML = '<strong>Enter a script, word count or minutes</strong> to see which plan fits.';
-      verdict.className = 'verdict';
-    } else if (rec) {
-      verdict.className = 'verdict ok';
-      verdict.innerHTML = '<span class="tag">Best fit</span><strong>' + rec.name + '</strong> (' +
-        (rec.billing === 'annual' ? 'billed yearly' : 'billed monthly') + ') — ' + money(rec.costMonth) +
-        '/mo, about ' + fmt(rec.utilisation * 100) + '% of its credits used. ' +
-        (rec.costPerOutputMin !== null ? 'That is roughly <strong>' + money(rec.costPerOutputMin) + ' per finished minute</strong>.' : '');
-      var cheaper = null;
-      r.plans.forEach(function (p) {
-        if (!p.fits && p.download && p.costMonth > 0 && p.costMonth < rec.costMonth && r.needCredits - p.capacity <= p.capacity * 0.5) cheaper = p;
-      });
-      if (cheaper) {
-        verdict.innerHTML += '<br><small>' + cheaper.name + ' is short by about ' + fmt(Math.ceil(r.needCredits - cheaper.capacity)) +
-          ' credits a month. Top-up credits roll over and may cost less than upgrading; check the top-up price in Billing first.</small>';
-      }
-    } else if (r.recommendation === 'pro-tier') {
-      verdict.className = 'verdict warn';
-      verdict.innerHTML = '<span class="tag">Higher tier</span>You need about <strong>' + fmt(Math.ceil(r.needCredits)) +
-        ' credits/month</strong>, more than the base Pro allowance. Pro offers larger credit tiers — the smallest that fits is <strong>' +
-        fmt(r.proTier) + ' credits/month</strong>. Check the current tier price on the official pricing page.';
-    } else {
-      verdict.className = 'verdict warn';
-      verdict.innerHTML = '<span class="tag">Team / Enterprise</span>You need about <strong>' + fmt(Math.ceil(r.needCredits)) +
-        ' credits/month</strong>, above the largest self-serve Pro tier. Team or Enterprise plans (custom quote) are the realistic option.';
-    }
-
-    var rows = r.plans.map(function (p) {
-      var status = p.fits ? (p.usable ? '<span class="pill ok">Fits</span>' : '<span class="pill muted">Fits, no download</span>')
-        : '<span class="pill no">Short ' + fmt(Math.ceil(r.needCredits - p.capacity)) + '</span>';
-      return '<tr' + (p.id === r.recommendation ? ' class="rec"' : '') + '>' +
-        '<th scope="row">' + p.name + '<small>' + (p.billing === 'annual' ? 'yearly' : 'monthly') + '</small></th>' +
-        '<td>' + money(p.costMonth) + '<small>' + money(p.costYear) + '/yr</small></td>' +
-        '<td>' + fmt(p.capacity) + '</td>' +
-        '<td>' + mins(p.maxOutputMin) + '</td>' +
-        '<td>' + (p.costPerOutputMin === null || p.price === 0 || !p.fits ? '–' : money(p.costPerOutputMin)) + '</td>' +
-        '<td>' + status + '</td></tr>';
-    }).join('');
-    $('planRows').innerHTML = rows;
-    $('capNote').textContent = i.billing === 'annual'
-      ? 'Yearly plans get one credit pool for the year; shown here as a monthly average. Basic is monthly only.'
-      : 'Monthly credits reset each billing period; bought top-ups roll over.';
-    writeHash();
-  }
-
-  function writeHash() {
-    var p = new URLSearchParams();
-    // The script text itself is never put in the URL, only its counts.
-    FIELDS.forEach(function (f) { p.set(f, $(f).value); });
-    p.set('lip', $('lipSync').checked ? 1 : 0);
-    p.set('bill', $('billAnnual').checked ? 'y' : 'm');
-    p.set('dl', $('needDownload').checked ? 1 : 0);
-    var h = '#' + p.toString();
-    try { if (location.hash !== h && history.replaceState) history.replaceState(null, '', h); } catch (e) { /* sandboxed frame */ }
-  }
-
-  function readHash() {
-    if (!location.hash || location.hash.length < 2) return;
-    var p = new URLSearchParams(location.hash.slice(1));
-    FIELDS.forEach(function (f) { if (p.has(f)) $(f).value = p.get(f); });
-    if (p.has('lip')) $('lipSync').checked = p.get('lip') === '1';
-    if (p.has('bill')) { $('billAnnual').checked = p.get('bill') === 'y'; $('billMonthly').checked = p.get('bill') !== 'y'; }
-    if (p.has('dl')) $('needDownload').checked = p.get('dl') === '1';
-  }
-
-  function onScript() {
-    var c = countText($('script').value);
-    $('words').value = c.words;
-    $('cjk').value = c.cjk;
-    $('scriptCount').textContent = fmt(c.words) + ' words' + (c.cjk ? ' · ' + fmt(c.cjk) + ' CJK characters' : '');
-    render();
-  }
-
-  function init() {
-    readHash();
-    $('script').addEventListener('input', onScript);
-    var all = document.querySelectorAll('#calc input, #calc select');
-    for (var k = 0; k < all.length; k++) {
-      if (all[k].id === 'script') continue;
-      all[k].addEventListener('input', render);
-      all[k].addEventListener('change', render);
-    }
-    var pace = document.querySelectorAll('[data-wpm]');
-    for (var j = 0; j < pace.length; j++) {
-      pace[j].addEventListener('click', function (e) {
-        $('wpm').value = e.currentTarget.getAttribute('data-wpm');
-        render();
-      });
-    }
-    $('copyLink').addEventListener('click', function () {
-      writeHash();
-      var url = location.href;
-      var fallback = function () { $('copyLink').textContent = 'Copy the address bar'; };
-      var done = function () { $('copyLink').textContent = 'Link copied'; setTimeout(function () { $('copyLink').textContent = 'Copy share link'; }, 1800); };
-      if (navigator.clipboard && navigator.clipboard.writeText) {
-        navigator.clipboard.writeText(url).then(done, fallback);
-      } else { fallback(); }
-    });
-    $('reset').addEventListener('click', function () {
-      try { if (history.replaceState) history.replaceState(null, '', location.pathname); } catch (e) { /* ignore */ }
-      $('calc').reset();
-      $('scriptCount').textContent = '0 words';
-      render();
-    });
-    render();
-  }
-
-  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
-  else init();
-})(typeof window !== 'undefined' ? window : globalThis);
+  return {
+    DATA: DATA,
+    countText: countText,
+    scriptMinutes: scriptMinutes,
+    wordsForMinutes: wordsForMinutes,
+    normalise: normalise,
+    planAllowance: planAllowance,
+    creditsAfterFree: creditsAfterFree,
+    maxOutputMinutes: maxOutputMinutes,
+    compute: compute
+  };
+});

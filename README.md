@@ -8,15 +8,19 @@ No build step, no server, no external requests.
    `index.html` (canonical, og:url, og:image, twitter:image, JSON-LD url), `robots.txt` and `sitemap.xml`).
 2. Upload every file in this folder to the repo root (including `.nojekyll`).
 3. Settings → Pages → Deploy from branch → `main` / root.
-4. Replace `YOUR_REF` in the CTA link (`index.html`, id `ctaLink`) with your affiliate referral link once approved.
+4. The outbound button is set in **one place**: the `CTA` object at the top of `app.js`.
+   It ships as the official site with `affiliate: false` ("Not an affiliate link").
+   Once the affiliate program approves you, set `url` to your referral link and `affiliate: true` —
+   rel, badge and disclosure then switch automatically. Nothing else needs to change.
 5. Submit `sitemap.xml` in Google Search Console.
 
 ## Updating prices
 All plan data lives in `DATA` at the top of `calc.js`; the visible tables/FAQ in `index.html` mention the same numbers
-and the check date (2026-12-14). Update both together.
+and the check date (2026-12-15). Update both together.
 
 ## Files
 - `index.html` — page, SEO meta, FAQ + JSON-LD
 - `styles.css` — responsive styles, dark mode
-- `calc.js` — calculator logic (pure functions + UI)
+- `calc.js` — calculator logic (pure functions only, no DOM)
+- `app.js` — UI wiring + the single `CTA` setting
 - `robots.txt`, `sitemap.xml`, `og.png`, `.nojekyll`
