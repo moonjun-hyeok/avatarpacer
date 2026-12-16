@@ -6,6 +6,10 @@
  *   Later: url = your approved affiliate link, affiliate = true
  *          → rel becomes "sponsored nofollow noopener" and the affiliate disclosure appears.
  *   Nothing else in index.html, calc.js or styles.css needs to change.
+ *
+ * ▸ Voiceover CTA (second monetization path): the ScriptPacer button and the ElevenLabs
+ *   affiliate link live in index.html markup only (ids voiceCta, voiceAffLink) — no JavaScript,
+ *   so they also work with JS off. Change them there, in one place.
  */
 (function () {
   'use strict';
